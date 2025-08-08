@@ -1,0 +1,566 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>Volcano Mobile — 3D Platformer Demo</title>
+  <style>
+    html,body{height:100%;margin:0;background:#071018;overflow:hidden;-webkit-user-select:none;-ms-touch-action:none;touch-action:none}
+    canvas{display:block}
+    #hud{position:fixed;left:12px;top:12px;z-index:60;color:#fff;font-family:Inter,system-ui,Arial,Helvetica,sans-serif}
+    .panel{background:rgba(0,0,0,0.45);padding:8px 12px;border-radius:10px}
+    #controlsRight{position:fixed;right:20px;bottom:20px;z-index:60;display:flex;flex-direction:column;gap:12px}
+    .btn{width:84px;height:84px;border-radius:50%;background:rgba(255,255,255,0.08);display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700;font-size:20px;user-select:none;touch-action:manipulation}
+    #joystickZone{position:fixed;left:12px;bottom:12px;width:140px;height:140px;z-index:50}
+    #message{position:fixed;right:12px;top:12px;z-index:60;color:#fff;display:none}
+    #loading{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:100;color:#fff;background:rgba(0,0,0,0.6);padding:12px 16px;border-radius:8px;font-family:Inter,Arial}
+    a.small{color:#88f;text-decoration:underline}
+  </style>
+
+  <!-- nipplejs (UMD) for on-screen joystick -->
+  <script src="https://cdn.jsdelivr.net/npm/nipplejs@0.10.0/dist/nipplejs.min.js"></script>
+</head>
+<body>
+  <div id="hud" class="panel">
+    <div><strong>Volcano Level (Mobile)</strong></div>
+    <div style="font-size:13px;margin-top:6px">Move with left stick — Jump / Fire on right</div>
+    <div style="margin-top:6px;font-size:14px">
+      Power: <span id="powerState">Small</span><br>
+      Lives: <span id="lives">3</span><br>
+      Score: <span id="score">0</span><br>
+      Checkpoint: <span id="checkpointState">Start</span>
+    </div>
+  </div>
+
+  <div id="message" class="panel"></div>
+  <div id="loading">Loading assets, please wait... (models & physics)</div>
+
+  <!-- joystick area -->
+  <div id="joystickZone"></div>
+
+  <!-- right-side buttons -->
+  <div id="controlsRight">
+    <div id="btnJump" class="btn">A</div>
+    <div id="btnFire" class="btn">B</div>
+  </div>
+
+  <script type="module">
+  import * as THREE from 'https://unpkg.com/three@0.152.2/build/three.module.js';
+  import { GLTFLoader } from 'https://unpkg.com/three@0.152.2/examples/jsm/loaders/GLTFLoader.js';
+  import { OrbitControls } from 'https://unpkg.com/three@0.152.2/examples/jsm/controls/OrbitControls.js';
+  import * as CANNON from 'https://cdn.jsdelivr.net/npm/cannon-es@0.20.0/dist/cannon-es.js';
+
+  // ---------- Public placeholder models (free & permissive)
+  // You can replace these with your own GLB files in the same folder later.
+  const PLAYER_GLTF = 'https://threejs.org/examples/models/gltf/RobotExpressive/RobotExpressive.glb';
+  // coin / flower use procedural meshes in this build
+
+  // ---------- Basic three.js scene ----------
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x0b0b10);
+
+  const camera = new THREE.PerspectiveCamera(62, innerWidth/innerHeight, 0.1, 500);
+  camera.position.set(0, 8, 18);
+
+  const renderer = new THREE.WebGLRenderer({ antialias:true });
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.shadowMap.enabled = true;
+  renderer.outputEncoding = THREE.sRGBEncoding;
+  document.body.appendChild(renderer.domElement);
+
+  window.addEventListener('resize', ()=> {
+    camera.aspect = innerWidth/innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(innerWidth, innerHeight);
+  });
+
+  // controls (helpful for debugging; disable when mobile play)
+  const controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.enabled = false;
+
+  // lighting
+  const hemi = new THREE.HemisphereLight(0xfff7e6, 0x222233, 0.6);
+  scene.add(hemi);
+  const sun = new THREE.DirectionalLight(0xfff1d1, 0.9);
+  sun.position.set(40, 60, 10);
+  sun.castShadow = true;
+  sun.shadow.mapSize.set(2048,2048);
+  scene.add(sun);
+
+  // ---------- Cannon-es physics ----------
+  const world = new CANNON.World({ gravity: new CANNON.Vec3(0, -25, 0) });
+  world.broadphase = new CANNON.SAPBroadphase(world);
+  world.solver.iterations = 10;
+
+  const matDefault = new CANNON.Material('default');
+  const matGround = new CANNON.Material('ground');
+  world.addContactMaterial(new CANNON.ContactMaterial(matDefault, matGround, { friction:0.6, restitution:0 }));
+
+  // ---------- Terrain: procedural volcano heightfield ----------
+  const TERRAIN_SIZE = 120;
+  function makeVolcanoHeightfield() {
+    const size = 96;
+    const positions = [];
+    const heights = new Float32Array(size*size);
+    const geom = new THREE.PlaneGeometry(TERRAIN_SIZE, TERRAIN_SIZE, size-1, size-1);
+    geom.rotateX(-Math.PI/2);
+
+    function noise(x,z){
+      let v=0,amp=1,f=0.06;
+      for(let i=0;i<4;i++){ v += Math.sin((x+3.4*i)*f)*Math.cos((z-1.2*i)*f)*amp; amp *= 0.5; f *= 2.0;}
+      return v;
+    }
+    for(let iz=0; iz<size; iz++){
+      for(let ix=0; ix<size; ix++){
+        const idx = ix + iz*size;
+        const vx = (ix/(size-1)-0.5)*TERRAIN_SIZE;
+        const vz = (iz/(size-1)-0.5)*TERRAIN_SIZE;
+        const dist = Math.sqrt(vx*vx + vz*vz);
+        let y = Math.max(0, 18 - dist*0.75);
+        if (dist < 6) y += -6 * Math.exp(-dist*0.4);
+        y += noise(vx, vz) * 1.6;
+        heights[idx] = y - 1.0;
+        geom.attributes.position.setY(idx, heights[idx]);
+      }
+    }
+    geom.computeVertexNormals();
+    const mat = new THREE.MeshStandardMaterial({ color:0x4b3b33, roughness:1 });
+    const mesh = new THREE.Mesh(geom, mat);
+    mesh.receiveShadow = true;
+    scene.add(mesh);
+
+    // lava plane in crater
+    const lavaMat = new THREE.MeshStandardMaterial({ color:0xff4a2b, emissive:0xff6a3a, roughness:0.9 });
+    const lava = new THREE.Mesh(new THREE.CircleGeometry(8, 32), lavaMat);
+    lava.rotation.x = -Math.PI/2;
+    lava.position.set(0, heights[Math.floor(size/2) + Math.floor(size/2)*size] + 0.08, 0);
+    scene.add(lava);
+
+    // create cannon heightfield
+    const hfRows = [];
+    for (let i=0;i<size;i++){
+      const row = [];
+      for (let j=0;j<size;j++) row.push(heights[j + i*size]);
+      hfRows.push(row);
+    }
+    const hfShape = new CANNON.Heightfield(hfRows, { elementSize: TERRAIN_SIZE/(size-1) });
+    const hfBody = new CANNON.Body({ mass:0, material: matGround });
+    hfBody.addShape(hfShape);
+    hfBody.position.set(-TERRAIN_SIZE/2, 0, -TERRAIN_SIZE/2);
+    world.addBody(hfBody);
+
+    return { mesh, lava };
+  }
+  const terrain = makeVolcanoHeightfield();
+
+  // ---------- flat start platform area ----------
+  const startGeom = new THREE.BoxGeometry(80, 1, 40);
+  const startMat = new THREE.MeshStandardMaterial({ color:0x6b5a4a });
+  const startMesh = new THREE.Mesh(startGeom, startMat);
+  startMesh.position.set(0, -0.5, 20);
+  startMesh.receiveShadow = true; scene.add(startMesh);
+  const startBody = new CANNON.Body({ mass:0, shape: new CANNON.Box(new CANNON.Vec3(40,0.5,20)), material: matGround });
+  startBody.position.copy(startMesh.position);
+  world.addBody(startBody);
+
+  // ---------- platforms ----------
+  const platforms = [];
+  function addPlatform(x,z,w=6,d=6,y=1,color=0x8b6b3b){
+    const g = new THREE.BoxGeometry(w,0.8,d);
+    const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color }));
+    m.position.set(x,y,z); m.castShadow=true; m.receiveShadow=true; scene.add(m);
+    const b = new CANNON.Body({ mass:0, material: matGround });
+    b.addShape(new CANNON.Box(new CANNON.Vec3(w/2,0.4,d/2)));
+    b.position.set(x,y,z); world.addBody(b);
+    platforms.push({mesh:m,body:b});
+    return {mesh:m,body:b};
+  }
+
+  addPlatform(0, 22, 14, 8, 1.0);   // start
+  addPlatform(10, 18, 8, 6, 2.6);
+  addPlatform(20, 12, 8, 6, 4.2);
+  addPlatform(30, 6, 10, 6, 5.6);
+  addPlatform(42, 2, 8, 4, 6.4);    // checkpoint area
+  addPlatform(56, -2, 10, 6, 6.8);
+
+  // moving platform (kinematic)
+  const moving = addPlatform(24, 6, 6, 6, 3.0, 0x6b4e2f);
+
+  // ---------- checkpoint ----------
+  const checkpointPos = new THREE.Vector3(42, 8.5, 2);
+  let checkpointActivated = false;
+  const checkpointMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.28,0.28,2,12), new THREE.MeshStandardMaterial({ color:0x1ae0ff, emissive:0x1ae0ff }));
+  checkpointMesh.position.copy(checkpointPos); scene.add(checkpointMesh);
+
+  // ---------- coin system ----------
+  const coins = [];
+  function spawnCoin(x,y,z){
+    const g = new THREE.TorusGeometry(0.35,0.09,10,20);
+    const m = new THREE.Mesh(g, new THREE.MeshStandardMaterial({ color:0xffd84a, emissive:0xffd84a }));
+    m.rotation.x = Math.PI/2; m.position.set(x,y,z); scene.add(m);
+    // sensor body (kinematic, no response)
+    const body = new CANNON.Body({ mass:0, type: CANNON.Body.KINEMATIC });
+    body.addShape(new CANNON.Sphere(0.45));
+    body.position.set(x,y,z);
+    world.addBody(body);
+    coins.push({mesh:m,body, collected:false});
+  }
+  spawnCoin(2, 2.4, 20);
+  spawnCoin(8, 4.0, 18);
+  spawnCoin(16, 5.8, 12);
+  spawnCoin(28, 6.6, 6);
+  spawnCoin(38, 7.6, 2); // near checkpoint
+  spawnCoin(50, 6.8, -1);
+
+  // ---------- player (GLTF model loaded) ----------
+  const loader = new GLTFLoader();
+  let playerMesh = null;
+  let mixer = null;
+
+  // visual fallback while model loads (simple capsule)
+  const fallbackPlayer = new THREE.Group();
+  const bodyMat = new THREE.MeshStandardMaterial({ color:0xff3333 });
+  const headMat = new THREE.MeshStandardMaterial({ color:0xffdbb8 });
+  const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.9,0.9,1.5,12), bodyMat); torso.position.y = 1.0;
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.6,12,10), headMat); head.position.y = 2.05;
+  fallbackPlayer.add(torso); fallbackPlayer.add(head);
+  scene.add(fallbackPlayer);
+
+  // cannon player body (compound capsule approximation)
+  const playerStart = new CANNON.Vec3(0, 3, 20);
+  function createPlayerBody(){
+    const body = new CANNON.Body({ mass: 2.4, material: matDefault });
+    // cylinder torso
+    const cyl = new CANNON.Cylinder(0.9, 0.9, 1.5, 8);
+    const quat = new CANNON.Quaternion();
+    quat.setFromEuler(Math.PI/2, 0, 0);
+    body.addShape(cyl, new CANNON.Vec3(0,0,0), quat);
+    body.addShape(new CANNON.Sphere(0.6), new CANNON.Vec3(0, 1.1, 0));
+    body.addShape(new CANNON.Sphere(0.6), new CANNON.Vec3(0, -1.1, 0));
+    body.position.copy(playerStart);
+    body.linearDamping = 0.2;
+    body.angularDamping = 0.9;
+    world.addBody(body);
+    return body;
+  }
+  const playerBody = createPlayerBody();
+
+  // load GLTF player (free model used as placeholder)
+  loader.load(PLAYER_GLTF, gltf => {
+    playerMesh = gltf.scene;
+    playerMesh.scale.setScalar(0.9);
+    // align origin so feet line up with physics body roughly
+    playerMesh.position.set(0, -0.9, 0);
+    scene.add(playerMesh);
+    fallbackPlayer.visible = false;
+    if (gltf.animations && gltf.animations.length) {
+      mixer = new THREE.AnimationMixer(playerMesh);
+      const idle = THREE.AnimationClip.findByName(gltf.animations, 'Idle') || gltf.animations[0];
+      mixer.clipAction(idle).play();
+    }
+    hideLoading();
+  }, undefined, err => { console.warn('Player GLTF failed to load, using fallback.'); hideLoading(); });
+
+  // ---------- fire flower power-up ----------
+  const flower = new THREE.Group();
+  const fstem = new THREE.Mesh(new THREE.CylinderGeometry(0.08,0.08,1.2,8), new THREE.MeshStandardMaterial({ color:0x2b8b3a }));
+  fstem.position.y = 0.6;
+  const fpetal = new THREE.Mesh(new THREE.SphereGeometry(0.8, 12, 8), new THREE.MeshStandardMaterial({ color:0xff3b8b, emissive:0xff5f4a }));
+  fpetal.scale.set(0.55,0.55,0.55); fpetal.position.y = 1.25;
+  flower.add(fstem); flower.add(fpetal);
+  flower.position.set(20, 5.6, 12);
+  scene.add(flower);
+  let flowerAlive = true;
+
+  // ---------- enemies ----------
+  const enemies = [];
+  function spawnEnemy(x,y,z){
+    const mesh = new THREE.Mesh(new THREE.SphereGeometry(0.7, 12, 8), new THREE.MeshStandardMaterial({ color:0x7a3428 }));
+    mesh.castShadow=true; mesh.position.set(x,y,z); scene.add(mesh);
+    const body = new CANNON.Body({ mass:0.8, material: matDefault });
+    body.addShape(new CANNON.Sphere(0.7)); body.position.set(x,y,z);
+    body.userData = { dir: Math.random()<0.5?1:-1, speed: 1.2 };
+    world.addBody(body);
+    enemies.push({mesh, body});
+  }
+  spawnEnemy(18, 1.2, 14);
+  spawnEnemy(36, 2.2, 8);
+
+  // ---------- fireballs ----------
+  const fireballs = [];
+  function shootFireball(){
+    if (playerState.power !== 'Fire') return;
+    // spawn in front of player using camera forward
+    const dir = new THREE.Vector3();
+    camera.getWorldDirection(dir); dir.y = 0; dir.normalize();
+    const spawn = new THREE.Vector3(playerBody.position.x, playerBody.position.y + 1.2, playerBody.position.z).add(dir.clone().multiplyScalar(1.2));
+    const mesh = new THREE.Mesh(new THREE.SphereGeometry(0.18, 8, 6), new THREE.MeshStandardMaterial({ color:0xff6b2b, emissive:0xff3b00 }));
+    mesh.position.copy(spawn); scene.add(mesh);
+    const body = new CANNON.Body({ mass:0.12, shape: new CANNON.Sphere(0.18), material: matDefault });
+    body.position.set(spawn.x, spawn.y, spawn.z);
+    body.velocity.set(dir.x*20, 2.4, dir.z*20);
+    world.addBody(body);
+    fireballs.push({mesh, body, life: 3.2});
+  }
+
+  // ---------- input (joystick via nipple.js + buttons) ----------
+  const joystickZone = document.getElementById('joystickZone');
+  const joystick = nipplejs.create({ zone: joystickZone, mode: 'static', position: {left:70, top:70}, color: '#fff', size: 110 });
+  let moveVec = { x: 0, z: 0 };
+
+  joystick.on('move', (evt, data) => {
+    if (!data) return;
+    const forward = -(data.vector.y); // forward/back
+    const sideways = data.vector.x;    // left/right
+    moveVec.x = sideways; moveVec.z = forward;
+  });
+  joystick.on('end', ()=> { moveVec.x = 0; moveVec.z = 0; });
+
+  // buttons
+  const btnJump = document.getElementById('btnJump');
+  const btnFire = document.getElementById('btnFire');
+  let jumpPressed = false;
+  btnJump.addEventListener('touchstart', e => { e.preventDefault(); jumpPressed = true; }, {passive:false});
+  btnJump.addEventListener('touchend', e => { jumpPressed = false; }, {passive:false});
+  btnFire.addEventListener('touchstart', e => { e.preventDefault(); shootFireball(); }, {passive:false});
+
+  // also allow mouse for debugging
+  btnJump.addEventListener('mousedown', ()=> jumpPressed = true);
+  window.addEventListener('mouseup', ()=> jumpPressed = false);
+
+  // ---------- player state ----------
+  const playerState = { onGround:false, speed:8, jumpImpulse:9.2, power:'Small', lives:3, score:0, respawnPoint: new THREE.Vector3(0,3,20) };
+
+  const powerEl = document.getElementById('powerState');
+  const livesEl = document.getElementById('lives');
+  const scoreEl = document.getElementById('score');
+  const checkpointEl = document.getElementById('checkpointState');
+
+  function updateHUD(){ powerEl.innerText = playerState.power; livesEl.innerText = playerState.lives; scoreEl.innerText = playerState.score; checkpointEl.innerText = checkpointActivated ? 'Midpoint' : 'Start'; }
+
+  // ---------- message helper ----------
+  const messageEl = document.getElementById('message');
+  let messageTimer = null;
+  function showMessage(text, seconds=2.2){
+    messageEl.style.display = 'block'; messageEl.innerText = text;
+    if (messageTimer) clearTimeout(messageTimer);
+    messageTimer = setTimeout(()=> messageEl.style.display = 'none', seconds*1000);
+  }
+
+  function hideLoading(){ document.getElementById('loading').style.display = 'none'; }
+
+  // ---------- pickups & collision checks ----------
+  function handlePickups(){
+    // coins
+    for (const c of coins){
+      if (c.collected) continue;
+      const dx = playerBody.position.x - c.body.position.x;
+      const dy = playerBody.position.y - c.body.position.y;
+      const dz = playerBody.position.z - c.body.position.z;
+      if (dx*dx + dy*dy + dz*dz < 0.9*0.9){
+        c.collected = true; scene.remove(c.mesh); world.removeBody(c.body);
+        playerState.score += 100; showMessage('+100'); updateHUD();
+      }
+    }
+    // flower
+    if (flowerAlive){
+      const d = playerBody.position.distanceTo(new CANNON.Vec3(flower.position.x, flower.position.y, flower.position.z));
+      if (d < 1.8){
+        flowerAlive = false; scene.remove(flower); powerUp('Fire');
+      }
+    }
+    // checkpoint
+    const cpD = playerBody.position.distanceTo(new CANNON.Vec3(checkpointPos.x, checkpointPos.y, checkpointPos.z));
+    if (!checkpointActivated && cpD < 2.5){
+      checkpointActivated = true;
+      playerState.respawnPoint.copy(checkpointPos).add(new THREE.Vector3(0,1.2,0));
+      showMessage('Checkpoint reached!', 2.5);
+      updateHUD();
+    }
+  }
+
+  function powerUp(kind){
+    playerState.power = kind;
+    showMessage(kind + ' power!');
+    updateHUD();
+  }
+
+  function takeDamage(){
+    if (playerState.power === 'Fire'){ playerState.power = 'Super'; showMessage('Lost Fire'); }
+    else if (playerState.power === 'Super'){ playerState.power = 'Small'; showMessage('Shrunk'); }
+    else { playerState.lives -= 1; showMessage('You lost a life!'); respawn(); if (playerState.lives <= 0){ showMessage('Game Over — reload page',6); playerState.speed = 0; } }
+    updateHUD();
+  }
+
+  function respawn(){
+    playerBody.position.set(playerState.respawnPoint.x, playerState.respawnPoint.y, playerState.respawnPoint.z);
+    playerBody.velocity.set(0,0,0); playerBody.angularVelocity.set(0,0,0);
+  }
+
+  // ---------- enemies behavior ----------
+  function updateEnemies(dt){
+    for (let i=enemies.length-1; i>=0; --i){
+      const e = enemies[i];
+      e.body.position.x += e.body.userData.dir * e.body.userData.speed * dt;
+      e.mesh.position.copy(e.body.position);
+      if (e.body.position.x < -10 || e.body.position.x > 70) e.body.userData.dir *= -1;
+
+      // collision with player
+      const dx = e.body.position.x - playerBody.position.x;
+      const dy = e.body.position.y - playerBody.position.y;
+      const dz = e.body.position.z - playerBody.position.z;
+      if (dx*dx + dy*dy + dz*dz < 1.2*1.2){
+        if (playerBody.velocity.y < -3.6){
+          // stomp
+          scene.remove(e.mesh); world.removeBody(e.body); enemies.splice(i,1);
+          playerBody.velocity.y = 7.0;
+          playerState.score += 200; updateHUD();
+        } else {
+          takeDamage();
+        }
+      }
+    }
+  }
+
+  // ---------- update fireballs ----------
+  function updateFireballs(dt){
+    for (let i=fireballs.length-1; i>=0; --i){
+      const fb = fireballs[i];
+      fb.life -= dt;
+      fb.mesh.position.copy(fb.body.position);
+      if (fb.life <= 0){
+        scene.remove(fb.mesh); world.removeBody(fb.body); fireballs.splice(i,1);
+        continue;
+      }
+      // hit enemies
+      for (let j=enemies.length-1; j>=0; --j){
+        const e = enemies[j];
+        const dx = fb.body.position.x - e.body.position.x;
+        const dy = fb.body.position.y - e.body.position.y;
+        const dz = fb.body.position.z - e.body.position.z;
+        if (dx*dx + dy*dy + dz*dz < 1.3*1.3){
+          scene.remove(e.mesh); world.removeBody(e.body); enemies.splice(j,1);
+          scene.remove(fb.mesh); world.removeBody(fb.body); fireballs.splice(i,1);
+          playerState.score += 250; updateHUD();
+          break;
+        }
+      }
+    }
+  }
+
+  // ---------- simple lava detection ----------
+  function checkLava(){
+    const px = playerBody.position.x, pz = playerBody.position.z;
+    const dx = px - 0, dz = pz - 0;
+    if (dx*dx + dz*dz < 9*9 && playerBody.position.y < 2.2){
+      // in crater lava -> respawn & damage
+      takeDamage();
+      respawn();
+    }
+  }
+
+  // ---------- main loop ----------
+  const clock = new THREE.Clock();
+  let last = 0;
+
+  function animate(){
+    const dt = Math.min(clock.getDelta(), 0.05);
+    world.step(1/60, dt, 3);
+
+    // player movement from joystick
+    const camDir = new THREE.Vector3(); camera.getWorldDirection(camDir); camDir.y = 0; camDir.normalize();
+    const camRight = new THREE.Vector3().crossVectors(new THREE.Vector3(0,1,0), camDir).normalize();
+
+    let inputX = moveVec.x; let inputZ = moveVec.z;
+    if (Math.abs(inputX) < 0.05) inputX = 0;
+    if (Math.abs(inputZ) < 0.05) inputZ = 0;
+    const input = new THREE.Vector3(inputX, 0, inputZ);
+    if (input.lengthSq() > 0){
+      input.normalize();
+      const worldMove = camRight.clone().multiplyScalar(input.x).add(camDir.clone().multiplyScalar(-input.z));
+      const desired = worldMove.multiplyScalar(playerState.speed);
+      playerBody.velocity.x = THREE.MathUtils.lerp(playerBody.velocity.x, desired.x, 0.18);
+      playerBody.velocity.z = THREE.MathUtils.lerp(playerBody.velocity.z, desired.z, 0.18);
+      // rotate visual
+      const yaw = Math.atan2(desired.x, desired.z);
+      if (playerMesh) playerMesh.rotation.y = yaw;
+      else fallbackPlayer.rotation.y = yaw;
+    } else {
+      playerBody.velocity.x = THREE.MathUtils.lerp(playerBody.velocity.x, 0, 0.12);
+      playerBody.velocity.z = THREE.MathUtils.lerp(playerBody.velocity.z, 0, 0.12);
+    }
+
+    // jump
+    const onGround = Math.abs(playerBody.velocity.y) < 3 && playerBody.position.y < 4.5;
+    if (jumpPressed && onGround && !playerState._jumpDown) {
+      playerBody.velocity.y = playerState.jumpImpulse;
+      playerState._jumpDown = true;
+    }
+    if (!jumpPressed) playerState._jumpDown = false;
+
+    // moving platform animation
+    const t = performance.now() * 0.001;
+    const movingX = 24 + Math.sin(t*1.1)*6;
+    moving.mesh.position.x = movingX; moving.body.position.x = movingX;
+
+    // sync player visual to physics
+    if (playerMesh){ playerMesh.position.set(playerBody.position.x, playerBody.position.y - 0.9, playerBody.position.z); playerMesh.quaternion.copy(playerBody.quaternion); }
+    else { fallbackPlayer.position.set(playerBody.position.x, playerBody.position.y - 1.0, playerBody.position.z); fallbackPlayer.quaternion.copy(playerBody.quaternion); }
+
+    // pickups & enemies & fireballs
+    handlePickups();
+    updateEnemies(dt);
+    updateFireballs(dt);
+    checkLava();
+
+    // update coins' little spin
+    for (const c of coins) if (!c.collected) c.mesh.rotation.y += dt * 4;
+
+    // camera follow smoothly
+    const camTarget = new THREE.Vector3(playerBody.position.x, playerBody.position.y + 1.6, playerBody.position.z);
+    const desiredCam = camTarget.clone().add(new THREE.Vector3(0,6,14));
+    camera.position.lerp(desiredCam, 0.08);
+    camera.lookAt(camTarget);
+
+    // final render
+    renderer.render(scene, camera);
+    requestAnimationFrame(animate);
+  }
+
+  // ---------- spawn coins, enemies already added earlier ----------
+  // spawn more enemies near later platforms
+  spawnEnemy(54, 3.2, -1);
+
+  // ---------- initial HUD update ----------
+  updateHUD();
+
+  // ---------- ensure coins have cannon bodies already added earlier ----------
+
+  // ---------- start loop after short wait (allow model load) ----------
+  setTimeout(()=>{ animate(); }, 200);
+
+  // ---------- utility: spawnCoin bodies for physics (done above) ----------
+  // (coins were spawned)
+
+  // ---------- simple debug: enable keyboard for desktop testing ----------
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'f') shootFireball();
+    if (e.key === ' ') { jumpPressed = true; }
+    // WASD for testing
+    if (e.key === 'w') moveVec.z = -1;
+    if (e.key === 's') moveVec.z = 1;
+    if (e.key === 'a') moveVec.x = -1;
+    if (e.key === 'd') moveVec.x = 1;
+  });
+  window.addEventListener('keyup', (e) => {
+    if (e.key === ' ') jumpPressed = false;
+    if (['w','a','s','d'].includes(e.key)) { moveVec.x = 0; moveVec.z = 0; }
+  });
+
+  // ---------- hide loading when either model loaded or timeout ----------
+  setTimeout(()=> hideLoading(), 6000);
+
+  </script>
+</body>
+</html>
